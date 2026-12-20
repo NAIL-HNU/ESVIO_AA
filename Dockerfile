@@ -14,6 +14,9 @@
 #   env: BAG=/data/zurich_city_04_a_imu.bag  OUT_DIR=/out (default: a mktemp dir)
 #        PLAY_RATE=0.05 (upstream DSEC launch uses 0.2; with --cpus=3 rates 0.2 and 0.1 lose
 #        tracking and crash esvo_Tracking, see the replication log; ~12 min at 0.05)
+#        SYNC_RATE (default 100 * PLAY_RATE: /sync is published on wall time, so it must
+#        follow the playback rate to give one time surface per 10 ms of bag time, as upstream
+#        does with 20 Hz at 0.2x)
 #        ATE_PASS_M=2.0 (PASS threshold on aligned ATE RMSE [m]; paper 1.05, ESVO 3.71)
 #
 # Interactive shell:

@@ -15,11 +15,11 @@ data: downloaded authors' repacked DSEC zurich_city_04_a_imu.bag (8.3 GB, public
 demo: headless ESVIO_AA (AA-map mapping + IMU-aided TS tracking) on DSEC zurich_city_04_a, trajectory evaluated (ATE/RPE) against the bundled GT
 run_command: docker build -t osrr/nail-hnu__esvio_aa:demo . && docker run --rm --cpus=3 -e NVIDIA_VISIBLE_DEVICES=void -v <data>:/data:ro -v <out>:/out -e OUT_DIR=/out osrr/nail-hnu__esvio_aa:demo
 result: partial
-result_detail: "DSEC city04_a (35 s, 238 m) tracked end to end at 0.05x on 3 CPUs, 3493 poses; ATE 4.24 / 4.59 m, RPE t 10.2 / 10.7 % in 2 runs vs paper Table IV/III 1.05 m / 3.46 % (worse than paper's ESVO 3.71 m); authors' bundled trajectory re-evaluated: ATE 1.051 m (matches Table IV exactly); at 0.2x (upstream rate) and 0.1x tracking is lost and esvo_Tracking crashes"
-fixes: snapshots.ros.org apt 403 -> packages.ros.org with current ros.key; headless launch (no rqt/rviz) with bag/rate/output args and required rosbag play; PATH_TO_SAVE_TRAJECTORY overridden (hard-coded /home/njk); play rate 0.05 instead of 0.2 (CPU budget); own ATE/RPE evaluator (rpg_trajectory_evaluation not bundled) with fitted GT-camera body rotation for RPE
+result_detail: "DSEC city04_a (35 s, 238 m) tracked end to end at 0.05x on 3 CPUs with /sync matched to the playback rate (100 Hz of bag time, as upstream): ATE 1.466 / 1.377 / 1.447 m, RPE t 5.05 / 4.62 / 4.83 % in 3 runs vs paper Table IV/III 1.05 m / 3.46 % (ESVO 3.71 m), PASS under the unchanged ATE <= 2.0 m criterion; authors' bundled trajectory re-evaluated: 1.051 m; earlier 4.24 / 4.59 m were our launch error (20 Hz wall-time /sync at 0.05x gave 400 Hz time surfaces, IMU prior over 2.5 ms instead of 10 ms); 0.2x (upstream rate) and 0.1x still crash on 3 CPUs"
+fixes: snapshots.ros.org apt 403 -> packages.ros.org with current ros.key; headless launch (no rqt/rviz) with bag/rate/sync_rate/output args and required rosbag play; PATH_TO_SAVE_TRAJECTORY overridden (hard-coded /home/njk); play rate 0.05 instead of 0.2 (CPU budget) with /sync rate scaled to 100 x play rate (wall-time publisher; 5 Hz instead of 20 Hz); own ATE/RPE evaluator (rpg_trajectory_evaluation not bundled) with fitted GT-camera body rotation for RPE; demo fails on incomplete trajectories (GT coverage < 90 %)
 image_size: 4.03 GB
 build_minutes: 3
-work_minutes: 75
+work_minutes: 135
 date: "2026-12-19"
 ---
 
@@ -154,4 +154,112 @@ docker run --rm --name osrr_esvio_aa --cpus=3 -e NVIDIA_VISIBLE_DEVICES=void \
 - Wall time per run ~12 min at 0.05x; bag 8.3 GB.
 
 ## Reviewer note (2026-12-19)
-Verified in the run logs. Our evaluator on the authors' bundled city04_a trajectory gives ATE 1.051 m, matching Table IV, which validates the evaluator. Our own runs give ATE 4.237 / 4.588 m and RPE t 10.18 / 10.69 %. The demo prints `[demo] RESULT: FAIL` under the threshold fixed before the runs (ATE ≤ 2.0 m); it was not relaxed. Partial: the paper's method ran end to end on the authors' own data, but accuracy is about 4x worse than Table IV (worse than the ESVO baseline). It needed 0.05x playback on 3 CPUs because of the tracker crashes at 0.2x/0.1x. The cause of the gap (CPU-speed coupling?) is unconfirmed.
+Verified in the run logs. Line 3: our evaluator on the authors' bundled city04_a trajectory gives ATE 1.051 m, matching Table IV, which validates the evaluator. Line 24: our own runs give ATE 4.237 / 4.588 m and RPE t 10.18 / 10.69 %. Line 25: `[demo] RESULT: FAIL` under the threshold fixed before the runs (ATE ≤ 2.0 m); it was not relaxed. Partial: the paper's method ran end to end on the authors' own data, but accuracy is about 4x worse than Table IV (worse than the ESVO baseline). It needed 0.05x playback on 3 CPUs because of the tracker crashes at 0.2x/0.1x. The cause of the gap (CPU-speed coupling?) is unconfirmed.
+
+## Rerun (2026-12-20)
+
+Goal: close the ATE gap of the earlier runs (4.24 / 4.59 m vs Table IV 1.05 m) or explain it.
+Pass criterion unchanged: ATE <= 2.0 m. No upstream source was modified; the changes are in
+`docker/system_dsec_headless.launch`, `docker/run_demo.sh` and the `Dockerfile` header comment.
+
+**Cause found: our launch, not the method.** The gap came from the `/sync` trigger rate, which
+the earlier run left at the upstream value when it slowed the playback.
+
+- The time surfaces are rendered on each `/sync` message, stamped with the current sim time
+  (`ImageRepresentation.cpp:395-403`). `/sync` comes from `rostopic pub -s -r 20`, and
+  `rostopic pub` runs on **wall time** unless `--use-rostime` is given
+  (`rostopic/__init__.py:1795`, `create_publisher(..., disable_rostime=not options.use_rostime)`).
+  Upstream therefore pairs 20 Hz with 0.2x playback = one time surface every 10 ms of bag time,
+  and the launch file says so: "Modify the rate according to the speed that the bag is played"
+  (`system_dsec.launch:56`).
+- The earlier headless launch changed the playback to 0.05x but kept 20 Hz, i.e. a time surface
+  every 2.5 ms of bag time (400 Hz). Measured (diagnostic run, old settings, 95 s): 974 `/TS_left`
+  messages over 2.431 s of bag time = 400.2 Hz, median spacing 2.515 ms, while the tracker
+  produced poses at 100.1 Hz (`tracking_rate_hz: 100`, `ros::Rate` in sim time).
+- The tracker takes the newest time surface each cycle (every 4th one), but its IMU prior is
+  integrated between the **last two entries of the time-surface history**
+  (`esvo_Tracking.cpp:304-312`, `curImuTransferring`), i.e. over 2.5 ms instead of the 10 ms
+  between tracked frames. The rotation prior was thus about 4x too small. The constant-velocity
+  translation prior is per tracked frame (`esvo_Tracking.cpp:282-287`) and was not affected.
+- Effect in the trajectories: the earlier runs under-rotate in the right turn at 36485-36490 s.
+  Yaw about the camera y axis at 36505 s: authors' bundled trajectory 96.7 deg, earlier run 2
+  85.5 deg, earlier run 4 83.9 deg, rerun 5 (fixed) 95.7 deg. Path length: authors 240.2 m,
+  run 2 229.3 m, run 5 240.4 m. End position (camera frame): authors (62.7, 3.6, 98.2) m,
+  run 2 (58.6, 13.3, 111.6) m, run 5 (63.7, 8.1, 103.0) m.
+
+**Fix.** `sync_rate` argument in the headless launch; `run_demo.sh` sets
+`SYNC_RATE = 100 * PLAY_RATE` (5 Hz at 0.05x; 20 Hz at 0.2x, identical to upstream).
+
+**Second fix (demo logic).** A 0.1x run that crashed after 110 poses printed
+`RESULT: PASS (ATE 0.050 m)` (run 7), because the ATE of a 7 m fragment is small. The demo now
+fails when fewer than 90 % of the ground-truth poses have an associated estimate
+(`MIN_COVERAGE`); run 10 shows the new message. This makes the check stricter, the ATE
+threshold is untouched.
+
+**Other candidates checked.** Evaluation alignment: the evaluator still gives 1.051 m on the
+authors' trajectory (every run log, line 3). Calibration: `calib/dsec/zurich_city_04_a` and
+`camera_info_dsec.launch` hold the same intrinsics, rectification and projection, and the
+headless launch differs from upstream only in the bag path, rate, output directory and removed
+GUI nodes (`diff`). Thread counts are compile-time (`utils.h:35-36`: tracking 1, mapping 4) and
+unchanged. Dropped messages: not measured separately; the fixed runs give 3372-3472 poses over
+34.9 s (authors: 3327 over 33.8 s). The evaluation window differs slightly (authors' file starts
+1.1 s later, 167 vs 172 GT poses); restricting the earlier runs to the authors' window changed
+their ATE only from 4.24 to 4.17 m and 4.59 to 4.49 m, so the window was not the cause.
+
+**Runs** (all `--cpus=3`, `-e NVIDIA_VISIBLE_DEVICES=void`, `-e ROS_DOMAIN_ID=34`; runs 6-8 and
+9-10 ran in parallel, 3 CPUs each; lines 23-25 of the run logs):
+
+| run | play rate | /sync (wall) | poses | ATE [m] | RPE t [%] | RPE R [deg/m] | demo |
+|---|---|---|---|---|---|---|---|
+| paper Table IV/III | - | - | - | 1.050 | 3.46 | 0.08 | - |
+| bundled `_ours`, our evaluator | (0.2) | (20 Hz) | 3327 | 1.051 | 3.16 | 0.073 | - |
+| 2 (earlier) | 0.05 | 20 Hz | 3493 | 4.237 | 10.18 | 0.143 | FAIL |
+| 4 (earlier) | 0.05 | 20 Hz | 3493 | 4.588 | 10.69 | 0.146 | FAIL |
+| 5 | 0.05 | 5 Hz | 3472 | 1.466 | 5.05 | 0.089 | PASS |
+| 6 | 0.05 | 5 Hz | 3472 | 1.377 | 4.62 | 0.082 | PASS |
+| 9 (final image) | 0.05 | 5 Hz | 3372 | 1.447 | 4.83 | 0.085 | PASS |
+| 7 | 0.1 | 10 Hz | 110 | - | - | - | crash (printed PASS before the coverage guard) |
+| 10 (final image) | 0.1 | 10 Hz | 605 | - | - | - | FAIL, incomplete (34/174 GT poses) |
+| 8 | 0.2 | 20 Hz | 30 | - | - | - | FAIL, crash |
+
+```
+[demo] running ESVIO_AA on /data/zurich_city_04_a_imu.bag at rate 0.05, /sync at 5.0 Hz wall time, output in /out
+[demo] estimated poses: 3372
+[eval] associated 172/174 GT poses (3372 estimates), GT length 237.6 m
+[eval] ATE RMSE (SE3-aligned) = 1.447 m; RPE t = 4.83 %, RPE R = 0.085 deg/m
+[demo] RESULT: PASS (ATE 1.447 m <= 2.0 m; paper Table IV: 1.050 m, ESVO 3.711 m)
+```
+
+**Conclusion.** With the trigger rate matched to the playback rate, the three runs give ATE
+1.38-1.47 m, inside the criterion fixed before the first run and well below ESVO's 3.71 m. The
+rerun proposed `success` on that unchanged criterion; the result is kept at `partial` (see
+the reviewer note below). What remains open:
+
+- A residual of 0.33-0.42 m ATE (31-40 %) and 1.2-1.6 points of RPE t over the paper. Cause not
+  identified. Is it run-to-run variation of a timing-coupled system (the authors publish one
+  run), or the different playback rate (0.05x vs 0.2x changes the sim-clock step from 2 ms to
+  0.5 ms and the relative latency of mapping)? Not confirmed.
+- The upstream rate 0.2x and 0.1x still fail on 3 CPUs, also with a correct `/sync` rate. Run 8
+  (0.2x): `Inconsistent frame timestamp detected <timeSurfaceCallback> (new: 36474.771675, old
+  36473.133231), resetting`, `RESET THE SYSTEM`, then `double free or corruption (!prev)` in
+  esvo_Tracking. Runs 7 and 10 (0.1x): `terminate called after throwing an instance of
+  'std::length_error' what(): vector::_M_range_insert` in esvo2_Mapping (exit -6). So the
+  0.05x playback remains a deviation from the paper's set-up; these crashes look like a CPU
+  budget limit plus missing error handling, not confirmed on a faster machine.
+- The GPU was not used (the code is CPU only; `nvidia-smi` showed 30 C, 0 % before the runs).
+
+The statements in the Summary, Steps 7-9 and Limitations above that attribute the gap to an
+unknown cause or to CPU speed are superseded by this section. Image rebuilt
+(`osrr/nail-hnu__esvio_aa:demo`, 4.03 GB).
+
+
+## Reviewer note (2026-12-20)
+- **Verified:**
+  - Runs 5, 6 and 9 print `[demo] RESULT: PASS` (ATE 1.466 / 1.377 / 1.447 m ≤ 2.0 m, the criterion unchanged since the first run). Run 10 shows the new coverage guard failing an incomplete trajectory.
+  - Upstream `esvo_core/launch/system/DSEC/system_dsec.launch:56` says "Modify the rate according to the speed that the bag is played". This confirms the earlier 4.24/4.59 m came from our launch: 20 Hz wall-time /sync at 0.05x playback. It was not a defect of the method.
+  - The coverage guard is a stricter check, not a relaxation.
+- **Result kept at partial** (the rerun proposed success):
+  - only one of the six DSEC sequences in Table IV was run;
+  - playback is 0.05x, not the paper's 0.2x, which still crashes on 3 CPUs;
+  - ATE is still 31-40 % above the paper.
+- **The substantive improvement stands:** 4.2 → 1.4 m, and the cause is identified with evidence.

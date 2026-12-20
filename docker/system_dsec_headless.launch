@@ -6,6 +6,10 @@
   <arg name="bag" />
   <arg name="rate" default="0.05" />
   <arg name="out_dir" />
+  <!-- /sync is published by "rostopic pub", which runs on WALL time (disable_rostime), so its
+       rate must follow the playback rate: upstream uses 20 Hz at 0.2x, i.e. one time surface
+       every 10 ms of bag time (100 Hz). Keep sync_rate = 100 * rate. -->
+  <arg name="sync_rate" default="5" />
   <rosparam param="/use_sim_time">true</rosparam>
 
   <!-- Time surfaces generation -->
@@ -59,8 +63,8 @@
   </node>
 
   <!-- Synchronize both Time Surfaces using the rosbag timer -->
-  <node name="global_timer" pkg="rostopic" type="rostopic" args="pub -s -r 20 /sync std_msgs/Time 'now' ">
-    <!-- Modify the rate according to the speed that the bag is played-->
+  <node name="global_timer" pkg="rostopic" type="rostopic" args="pub -s -r $(arg sync_rate) /sync std_msgs/Time 'now' ">
+    <!-- Modify the rate according to the speed that the bag is played (upstream comment) -->
   </node>
 
   <!-- Calibration folder -->
